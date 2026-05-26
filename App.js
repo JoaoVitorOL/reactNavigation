@@ -1,5 +1,8 @@
-import { useState, useEffect } from "react";
-import { FlatList, StyleSheet, View } from "react-native";
+import AsyncStorage from "@react-native-async-storage/async-storage";
+import * as Location from "expo-location";
+import * as SQLite from "expo-sqlite";
+import { useEffect, useState } from "react";
+import { Alert, FlatList, StyleSheet, View } from "react-native";
 import {
   Appbar,
   Button,
@@ -12,116 +15,224 @@ import {
 import myColors from "./assets/colors.json";
 import myColorsDark from "./assets/colorsDark.json";
 
-export default function App() {
-  const [isSwitchOn, setIsSwitchOn] = useState(false); // variável para controle do darkMode
-  const [isLoading, setIsLoading] = useState(false); // variável para controle do loading do button
-  const [locations, setLocations] = useState(null); // variável para armazenar as localizações
+const DARK_MODE_STORAGE_KEY = "@my-location:dark-mode";
+const DATABASE_NAME = "my-location.db";
 
-  // Carrega tema default da lib RN PAPER com customização das cores. Para customizar o tema, veja:
-  // https://callstack.github.io/react-native-paper/docs/guides/theming/#creating-dynamic-theme-colors
-  const [theme, setTheme] = useState({
-    ...DefaultTheme,
-    myOwnProperty: true,
-    colors: myColors.colors,
-  });
+let databasePromise = null;
 
-  // load darkMode from AsyncStorage
-  async function loadDarkMode() {}
+async function initializeDatabase() {
+  if (!databasePromise) {
+    databasePromise = (async () => {
+      const db = await SQLite.openDatabaseAsync(DATABASE_NAME);
 
-  // darkMode switch event
-  async function onToggleSwitch() {
-    setIsSwitchOn(!isSwitchOn);
+      await db.execAsync(`
+        PRAGMA journal_mode = WAL;
+        CREATE TABLE IF NOT EXISTS locations (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          latitude REAL NOT NULL,
+          longitude REAL NOT NULL,
+          captured_at TEXT NOT NULL
+        );
+      `);
+
+      return db;
+    })().catch((error) => {
+      databasePromise = null;
+      throw error;
+    });
   }
 
-  // get location (bottao capturar localização)
+  return databasePromise;
+}
+
+function formatCoordinate(value) {
+  return Number(value).toFixed(6);
+}
+
+export default function App() {
+  const [isSwitchOn, setIsSwitchOn] = useState(false);
+  const [isLoading, setIsLoading] = useState(false);
+  const [locations, setLocations] = useState([]);
+
+  const theme = {
+    ...DefaultTheme,
+    myOwnProperty: true,
+    colors: isSwitchOn ? myColorsDark.colors : myColors.colors,
+  };
+
+  async function loadDarkMode() {
+    try {
+      const savedDarkMode = await AsyncStorage.getItem(DARK_MODE_STORAGE_KEY);
+
+      if (savedDarkMode !== null) {
+        setIsSwitchOn(JSON.parse(savedDarkMode));
+      }
+    } catch (error) {
+      Alert.alert("Erro", "Nao foi possivel carregar o tema salvo.");
+    }
+  }
+
+  async function onToggleSwitch() {
+    const nextValue = !isSwitchOn;
+
+    try {
+      setIsSwitchOn(nextValue);
+      await AsyncStorage.setItem(
+        DARK_MODE_STORAGE_KEY,
+        JSON.stringify(nextValue)
+      );
+    } catch (error) {
+      setIsSwitchOn(!nextValue);
+      Alert.alert("Erro", "Nao foi possivel salvar a preferencia de tema.");
+    }
+  }
+
+  async function saveLocation(latitude, longitude) {
+    const db = await initializeDatabase();
+
+    await db.runAsync(
+      "INSERT INTO locations (latitude, longitude, captured_at) VALUES (?, ?, ?)",
+      latitude,
+      longitude,
+      new Date().toISOString()
+    );
+  }
+
   async function getLocation() {
     setIsLoading(true);
 
-    // Localização fake, substituir por localização real do dispositivo
-    const coords = {
-      latitude: -23.5505199,
-      longitude: -46.6333094,
-    };
+    try {
+      const permission = await Location.requestForegroundPermissionsAsync();
 
-    setIsLoading(false);
-  }
+      if (permission.status !== "granted") {
+        Alert.alert(
+          "Permissao negada",
+          "Autorize a localizacao para capturar e salvar a sua posicao."
+        );
+        return;
+      }
 
-  // load locations from db sqlite - faz a leitura das localizações salvas no banco de dados
-  async function loadLocations() {
-    setIsLoading(true);
+      const servicesEnabled = await Location.hasServicesEnabledAsync();
 
-    // generate fake locations
-    const locations = [];
-    for (let i = 0; i < 5; i++) {
-      locations.push({
-        id: i,
-        latitude: -23.5505199 + i,
-        longitude: -46.6333094 + i,
+      if (!servicesEnabled) {
+        Alert.alert(
+          "Localizacao desativada",
+          "Ative os servicos de localizacao do dispositivo para continuar."
+        );
+        return;
+      }
+
+      const currentLocation = await Location.getCurrentPositionAsync({
+        accuracy: Location.Accuracy.Balanced,
       });
-    }
 
-    setLocations(locations);
-    setIsLoading(false);
+      await saveLocation(
+        currentLocation.coords.latitude,
+        currentLocation.coords.longitude
+      );
+      await loadLocations();
+    } catch (error) {
+      Alert.alert(
+        "Erro",
+        "Nao foi possivel capturar a localizacao neste momento."
+      );
+    } finally {
+      setIsLoading(false);
+    }
   }
 
-  // Use Effect para carregar o darkMode e as localizações salvas no banco de dados
-  // É executado apenas uma vez, quando o componente é montado
-  useEffect(() => {
-    loadDarkMode();
-    loadLocations();
-  }, []);
+  async function loadLocations() {
+    try {
+      const db = await initializeDatabase();
+      const savedLocations = await db.getAllAsync(
+        `SELECT id, latitude, longitude, captured_at AS capturedAt
+         FROM locations
+         ORDER BY id DESC`
+      );
 
-  // Efetiva a alteração do tema dark/light quando a variável isSwitchOn é alterada
-  // É executado sempre que a variável isSwitchOn é alterada
-  useEffect(() => {
-    if (isSwitchOn) {
-      setTheme({ ...theme, colors: myColorsDark.colors });
-    } else {
-      setTheme({ ...theme, colors: myColors.colors });
+      setLocations(savedLocations);
+    } catch (error) {
+      Alert.alert("Erro", "Nao foi possivel carregar as localizacoes salvas.");
     }
-  }, [isSwitchOn]);
+  }
+
+  useEffect(() => {
+    async function initializeApp() {
+      setIsLoading(true);
+
+      try {
+        await initializeDatabase();
+        await loadDarkMode();
+        await loadLocations();
+      } finally {
+        setIsLoading(false);
+      }
+    }
+
+    initializeApp();
+  }, []);
 
   return (
     <PaperProvider theme={theme}>
-      <Appbar.Header>
-        <Appbar.Content title="My Location BASE" />
-      </Appbar.Header>
-      <View style={{ backgroundColor: theme.colors.background }}>
-        <View style={styles.containerDarkMode}>
-          <Text>Dark Mode</Text>
-          <Switch value={isSwitchOn} onValueChange={onToggleSwitch} />
-        </View>
-        <Button
-          style={styles.containerButton}
-          icon="map"
-          mode="contained"
-          loading={isLoading}
-          onPress={() => getLocation()}
-        >
-          Capturar localização
-        </Button>
+      <View
+        style={[
+          styles.screen,
+          {
+            backgroundColor: theme.colors.background,
+          },
+        ]}
+      >
+        <Appbar.Header>
+          <Appbar.Content title="My Location" />
+        </Appbar.Header>
 
-        <FlatList
-          style={styles.containerList}
-          data={locations}
-          renderItem={({ item }) => (
-            <List.Item
-              title={`Localização ${item.id}`}
-              description={`Latitude: ${item.latitude} | Longitude: ${item.longitude}`}
-            ></List.Item>
-          )}
-        ></FlatList>
+        <View style={styles.content}>
+          <View style={styles.containerDarkMode}>
+            <Text variant="titleMedium">Dark Mode</Text>
+            <Switch value={isSwitchOn} onValueChange={onToggleSwitch} />
+          </View>
+
+          <Button
+            style={styles.containerButton}
+            icon="map"
+            mode="contained"
+            loading={isLoading}
+            disabled={isLoading}
+            onPress={getLocation}
+          >
+            Capturar localizacao
+          </Button>
+
+          <FlatList
+            style={styles.containerList}
+            data={locations}
+            keyExtractor={(item) => item.id.toString()}
+            ListEmptyComponent={
+              <Text style={styles.emptyText}>
+                Nenhuma localizacao salva ate agora.
+              </Text>
+            }
+            renderItem={({ item }) => (
+              <List.Item
+                title={`Localizacao ${item.id}`}
+                description={`Latitude: ${formatCoordinate(
+                  item.latitude
+                )} | Longitude: ${formatCoordinate(item.longitude)}`}
+              />
+            )}
+          />
+        </View>
       </View>
     </PaperProvider>
   );
 }
 
 const styles = StyleSheet.create({
-  container: {
+  screen: {
     flex: 1,
-    backgroundColor: "#fff",
-    alignItems: "center",
-    justifyContent: "center",
+  },
+  content: {
+    flex: 1,
   },
   containerDarkMode: {
     margin: 10,
@@ -134,6 +245,9 @@ const styles = StyleSheet.create({
   },
   containerList: {
     margin: 10,
-    height: "100%",
+  },
+  emptyText: {
+    marginTop: 24,
+    textAlign: "center",
   },
 });
